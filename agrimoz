@@ -1,0 +1,233 @@
+// Estrutura geral do projeto Agritech com IA
+
+agritech-app/
+├── backend/
+│   ├── index.js
+│   ├── config/
+│   │   └── db.js
+│   ├── models/
+│   │   └── Product.js
+│   ├── routes/
+│   │   └── products.js
+│   ├── services/
+│   │   ├── aiService.js
+│   │   └── smsService.js
+│   └── .env
+├── frontend/
+│   ├── lib/
+│   │   ├── main.dart
+│   │   ├── screens/
+│   │   │   ├── home_screen.dart
+│   │   │   └── add_product_screen.dart
+│   │   └── services/
+│   │       └── api_service.dart
+│   └── pubspec.yaml
+└── README.md
+
+// backend/index.js
+const express = require('express');
+const app = express();
+const productRoutes = require('./routes/products');
+const smsService = require('./services/smsService');
+require('dotenv').config();
+require('./config/db');
+
+app.use(express.json());
+app.use('/api/products', productRoutes);
+app.post('/webhook/sms', smsService.handleIncoming);
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+
+// backend/config/db.js
+const mongoose = require('mongoose');
+
+mongoose.connect(process.env.MONGO_URI, {
+  useNewUrlParser: true,
+  useUnifiedTopology: true,
+});
+
+module.exports = mongoose;
+
+// backend/models/Product.js
+const { Schema, model } = require('mongoose');
+
+const ProductSchema = new Schema({
+  farmerName: String,
+  phone: String,
+  product: String,
+  quantity: Number,
+  location: {
+    type: { type: String, default: 'Point' },
+    coordinates: [Number],
+  },
+  createdAt: { type: Date, default: Date.now },
+});
+
+ProductSchema.index({ location: '2dsphere' });
+module.exports = model('Product', ProductSchema);
+
+// backend/routes/products.js
+const express = require('express');
+const router = express.Router();
+const Product = require('../models/Product');
+
+router.get('/', async (req, res) => {
+  const { lng, lat, maxDistance = 50000 } = req.query;
+  const products = await Product.find({
+    location: {
+      $near: {
+        $geometry: { type: 'Point', coordinates: [lng, lat] },
+        $maxDistance: +maxDistance,
+      },
+    },
+  });
+  res.json(products);
+});
+
+router.post('/', async (req, res) => {
+  const doc = await Product.create(req.body);
+  res.status(201).json(doc);
+});
+
+module.exports = router;
+
+// backend/services/aiService.js
+const openai = require('openai');
+openai.apiKey = process.env.OPENAI_API_KEY;
+
+async function parseMessage(text) {
+  const prompt = `Extrair nome do agricultor, telefone, produto, quantidade e local de: "${text}"`;
+  const resp = await openai.chat.completions.create({
+    model: 'gpt-4o-mini',
+    messages: [{ role: 'user', content: prompt }],
+  });
+  return JSON.parse(resp.choices[0].message.content);
+}
+
+module.exports = { parseMessage };
+
+// backend/services/smsService.js
+const twilio = require('twilio');
+const ai = require('./aiService');
+const Product = require('../models/Product');
+
+const client = twilio(process.env.TWILIO_SID, process.env.TWILIO_TOKEN);
+
+async function handleIncoming(req, res) {
+  const msg = req.body.Body;
+  const from = req.body.From;
+  const data = await ai.parseMessage(msg);
+  const coords = [data.longitude, data.latitude];
+  await Product.create({ ...data, phone: from, location: { coordinates: coords } });
+  res.send('<Response><Message>Registrado com sucesso!</Message></Response>');
+}
+
+module.exports = { handleIncoming };
+
+// frontend/lib/main.dart
+void main() => runApp(MyApp());
+class MyApp extends StatelessWidget {
+  @override
+  Widget build(BuildContext ctx) {
+    return MaterialApp(
+      title: 'Agritech',
+      home: HomeScreen(),
+    );
+  }
+}
+
+// frontend/lib/screens/home_screen.dart
+import 'package:flutter/material.dart';
+import 'add_product_screen.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
+import '../services/api_service.dart';
+
+class HomeScreen extends StatefulWidget {
+  @override
+  _HomeScreenState createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  Set<Marker> markers = {};
+  @override
+  void initState() {
+    super.initState();
+    _loadProducts();
+  }
+
+  void _loadProducts() async {
+    final list = await ApiService.fetchProducts();
+    setState(() {
+      markers = list.map((p) => Marker(
+        markerId: MarkerId(p['id']),
+        position: LatLng(p['lat'], p['lng']),
+        infoWindow: InfoWindow(title: p['product'])
+      )).toSet();
+    });
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(title: Text('Mapa de Produção')),
+    body: GoogleMap(
+      initialCameraPosition: CameraPosition(target: LatLng(-17.9941, 36.5717), zoom: 10),
+      markers: markers,
+    ),
+    floatingActionButton: FloatingActionButton(
+      onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => AddProductScreen())),
+      child: Icon(Icons.add),
+    ),
+  );
+}
+
+// frontend/lib/screens/add_product_screen.dart
+class AddProductScreen extends StatelessWidget {
+  final _form = GlobalKey<FormState>();
+  final data = {};
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(title: Text('Nova Oferta')),
+    body: Padding(
+      padding: EdgeInsets.all(16),
+      child: Form(
+        key: _form,
+        child: Column(children: [
+          TextFormField(decoration: InputDecoration(labelText: 'Produto'), onSaved: (v) => data['product'] = v),
+          TextFormField(decoration: InputDecoration(labelText: 'Quantidade'), onSaved: (v) => data['quantity'] = int.parse(v!)),
+          TextFormField(decoration: InputDecoration(labelText: 'Latitude'), onSaved: (v) => data['lat'] = double.parse(v!)),
+          TextFormField(decoration: InputDecoration(labelText: 'Longitude'), onSaved: (v) => data['lng'] = double.parse(v!)),
+          SizedBox(height: 20),
+          ElevatedButton(
+            onPressed: () {
+              _form.currentState!.save();
+              ApiService.postProduct(data).then(() => Navigator.pop(c));
+            },
+            child: Text('Enviar')
+          )
+        ])
+      )
+    )
+  );
+}
+
+// frontend/lib/services/api_service.dart
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+
+class ApiService {
+  static const base = 'https://your-backend.com/api/products';
+
+  static Future<List<dynamic>> fetchProducts() async {
+    final resp = await http.get(Uri.parse('$base?lng=36.5717&lat=-17.9941'));
+    return jsonDecode(resp.body);
+  }
+
+  static Future postProduct(Map data) async {
+    await http.post(Uri.parse(base),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode(data)
+    );
+  }
+}
